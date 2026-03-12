@@ -1,4 +1,3 @@
-#coding:utf8
 import os
 import sys
 import argparse
@@ -102,15 +101,23 @@ def profle_svdllm_low_resource(model_name, model, calib_loader, dev):
         def forward(self, inp, **kwargs):
             inps[cache['i']] = inp.cpu()
             cache['i'] += 1
+            
+            attn_mask = kwargs.get('attention_mask', None)
+            pos_ids = kwargs.get('position_ids', None)
+            
             if cache['attention_mask'] is None:
-                cache['attention_mask'] = kwargs['attention_mask'].cpu()
-                if "opt" not in model_name:
-                    cache['position_ids'] = kwargs['position_ids'].cpu()
-            else:
-                cache['attention_mask'] = torch.cat((cache['attention_mask'], kwargs['attention_mask'].cpu()), dim=0)
-                if "opt" not in model_name:
-                    cache['position_ids'] = torch.cat((cache['position_ids'], kwargs['position_ids'].cpu()), dim=0)
+                cache['attention_mask'] = attn_mask.cpu() if attn_mask is not None else None
+            elif attn_mask is not None:
+                cache['attention_mask'] = torch.cat((cache['attention_mask'], attn_mask.cpu()), dim=0)
+                
+            if "opt" not in model_name:
+                if cache['position_ids'] is None:
+                    cache['position_ids'] = pos_ids.cpu() if pos_ids is not None else None
+                elif pos_ids is not None:
+                    cache['position_ids'] = torch.cat((cache['position_ids'], pos_ids.cpu()), dim=0)
+            
             raise ValueError
+        
     layers[0] = Catcher(layers[0])
     for batch in calib_loader:
         try:
@@ -152,9 +159,12 @@ def profle_svdllm_low_resource(model_name, model, calib_loader, dev):
             handles.append(subset[name].register_forward_hook(hook))
         for j in range(inps.shape[0]):
             if "opt" not in model_name:
-                outs[j] = layer(inps[j].unsqueeze(0), attention_mask=attention_masks[j].unsqueeze(0).to(dev), position_ids=position_ids[j].unsqueeze(0).to(dev))[0]
+                attn_mask = attention_masks[j].unsqueeze(0).to(dev) if attention_masks is not None else None
+                pos_ids = position_ids[j].unsqueeze(0).to(dev) if position_ids is not None else None
+                outs[j] = layer(inps[j].unsqueeze(0), attention_mask=attn_mask, position_ids=pos_ids)[0]
             else:
-                outs[j] = layer(inps[j].unsqueeze(0), attention_mask=attention_masks[j].unsqueeze(0).to(dev))[0]
+                attn_mask = attention_masks[j].unsqueeze(0).to(dev) if attention_masks is not None else None
+                outs[j] = layer(inps[j].unsqueeze(0), attention_mask=attn_mask)[0]
         for h in handles:
             h.remove()
         layer = layer.cpu()
@@ -511,18 +521,20 @@ if __name__ == '__main__':
     parser.add_argument('--updating_nsamples', type=int, default=16, help='Number of calibration data samples for udpating.')
     parser.add_argument('--save_path', type=str, default=None, help='the path to save the compressed model checkpoints.`')
     parser.add_argument('--profiling_mat_path', type=str, default=None, help='Local path to load the profiling matrices`')
-    parser.add_argument('--seed',type=int, default=0, help='Seed for sampling the calibration data')
+    parser.add_argument('--seed',type=int, default=0, help='Random seed for sampling the calibration data')
     parser.add_argument('--DEV', type=str, default="cuda", help='device')
     parser.add_argument('--model_seq_len', type=int, default=2048, help='the default sequence length of the LLM')
     parser.add_argument('--eval_batch_size', type=int, default=4, help='inference bactch size')
     parser.add_argument('--gen_seq_len', type=int, default=1024, help='generated sequence len for efficiency evaluation')
     parser.add_argument('--step', type=int, default=4, help='the step to run the compression')
     parser.add_argument('--lora', type=str, default=None, help='the lora updated weight path to run the accuracy evaluation')
+    parser.add_argument('--hf_token', type=str, default=None, help='HF token')
     
     args = parser.parse_args()
+    set_random_seeds(args.seed)
     args.ratio = 1- args.ratio
     if args.step == 1:
-        model, tokenizer = get_model_from_huggingface(model_id=args.model)
+        model, tokenizer = get_model_from_huggingface(model_id=args.model, hf_token=args.hf_token)
         model = model.eval()
         if args.profiling_mat_path is None:
             cali_white_data = get_calib_train_data(args.dataset, tokenizer, args.whitening_nsamples, seqlen=args.model_seq_len)
@@ -533,6 +545,7 @@ if __name__ == '__main__':
             profiling_mat = torch.load(args.profiling_mat_path)
         whitening(args.model, model, profiling_mat, args.ratio, args.DEV)
         if args.save_path is not None:
+            os.makedirs(args.save_path, exist_ok=True)
             torch.save({'model': model, 'tokenizer': tokenizer}, args.save_path + "/" + args.model.replace("/", "_").replace("-", "_") +'_whitening_only_' + str(args.ratio) + '.pt')   # fp32
     elif args.step == 2:
         model, tokenizer = get_model_from_huggingface(model_id=args.model)
@@ -543,11 +556,13 @@ if __name__ == '__main__':
             cali_white_data = get_calib_train_data(args.dataset, tokenizer, args.whitening_nsamples, seqlen=args.model_seq_len)
             profiling_mat = profle_svdllm_low_resource(args.model, model, cali_white_data, args.DEV)
             if args.save_path is not None:
+                os.makedirs(args.save_path, exist_ok=True)
                 torch.save(profiling_mat, args.save_path + "/" + args.model.replace("/", "_").replace("-", "_") + '_profiling_'+ args.dataset + '_' + str(args.whitening_nsamples)  + '_' + str(args.seed)+ '.pt')
         else:
             profiling_mat = torch.load(args.profiling_mat_path)
         whitening_local_update(args.model, model, dataloader, profiling_mat, args.ratio, args.DEV)
         if args.save_path is not None:
+            os.makedirs(args.save_path, exist_ok=True)
             torch.save({'model': model, 'tokenizer': tokenizer}, args.save_path + "/" + args.model.replace("/", "_").replace("-", "_") +'_whitening_then_update_' + str(args.ratio) + '.pt')  # fp32
     elif args.step == 3:
         model, tokenizer = get_model_from_huggingface(args.model)
