@@ -13,16 +13,18 @@ dev = torch.device("cuda")
 
 def get_model_from_huggingface(model_id):
     from transformers import AutoModelForCausalLM, LlamaTokenizer, AutoTokenizer, LlamaForCausalLM
-    if "opt" in model_id or "mistral" in model_id:
-        tokenizer = AutoTokenizer.from_pretrained(model_id, device_map="cpu", trust_remote_code=True)
+    if "llama-7b-hf" in model_id:
+        tokenizer = LlamaTokenizer.from_pretrained(model_id, trust_remote_code=True)
     else:
-        tokenizer = LlamaTokenizer.from_pretrained(model_id, device_map="cpu", trust_remote_code=True)
-    model = AutoModelForCausalLM.from_pretrained(model_id, device_map="cpu", torch_dtype=torch.float16, trust_remote_code=True, cache_dir=None)
+        tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
+        
+    
+    model = AutoModelForCausalLM.from_pretrained(model_id, device_map="cuda", torch_dtype=torch.float16, trust_remote_code=True, cache_dir=None)
     model.seqlen = 2048
     return model, tokenizer
 
 def get_model_from_local(model_id):
-    pruned_dict = torch.load(model_id, weights_only=False, map_location='cpu')
+    pruned_dict = torch.load(model_id, weights_only=False, map_location='cuda')
     tokenizer, model = pruned_dict['tokenizer'], pruned_dict['model']
     return model, tokenizer
 
